@@ -1,0 +1,38 @@
+# Production overrides — loaded on top of values.yaml
+replicaCount: 4
+
+hpa:
+  minReplicas: 4
+  maxReplicas: 50
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    cpu: 1000m
+    memory: 1Gi
+
+ingress:
+  hosts:
+    - host: app.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/waf-acl-id: "prod-waf-acl"
+    alb.ingress.kubernetes.io/certificate-arn: "arn:aws:acm:us-east-1:123456789012:certificate/prod-cert"
+
+serviceAccount:
+  annotations:
+    eks.amazonaws.com/role-arn: "arn:aws:iam::123456789012:role/prod-app-role"
+
+env:
+  APP_ENV: production
+  LOG_LEVEL: WARNING
+
+podAnnotations:
+  prometheus.io/scrape: "true"
+  prometheus.io/port: "8080"
+  cluster-autoscaler.kubernetes.io/safe-to-evict: "true"

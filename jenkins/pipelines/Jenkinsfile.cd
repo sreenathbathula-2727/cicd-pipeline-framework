@@ -1,0 +1,277 @@
+#!/usr/bin/env groovy
+/**
+ * Jenkinsfile.cd — Continuous Delivery Pipeline
+ *
+ * Triggered by: successful CI build on main/release branches
+ * Stages: dev (auto) → staging (auto + smoke) → production (canary approval)
+ *
+ * Parameters (set at trigger or manually):
+ *   IMAGE_TAG     — Docker image tag from CI (required)
+ *   TARGET_ENV    — Override deployment target: dev|staging|prod (optional)
+ *   DRY_RUN       — If true, helm --dry-run only (default: false)
+ */
+
+@Library('cicd-framework') _
+
+pipeline {
+    agent {
+        label 'deploy-agent'
+    }
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '30'))
+        timeout(time: 60, unit: 'MINUTES')
+        timestamps()
+        ansiColor('xterm')
+    }
+
+    parameters {
+        string(
+            name:         'IMAGE_TAG',
+            defaultValue: '',
+            description:  'Docker image tag to deploy (e.g. abc1234-42)'
+        )
+        choice(
+            name:    'TARGET_ENV',
+            choices: ['all', 'dev', 'staging', 'prod'],
+            description: 'Environment to deploy to (all = full pipeline)'
+        )
+        booleanParam(
+            name:         'DRY_RUN',
+            defaultValue: false,
+            description:  'Run helm upgrade --dry-run without making changes'
+        )
+        booleanParam(
+            name:         'SKIP_CANARY',
+            defaultValue: false,
+            description:  'Skip canary and deploy 100% immediately (emergency only)'
+        )
+    }
+
+    environment {
+        SERVICE_NAME   = "${env.SERVICE_NAME ?: 'app'}"
+        ECR_REGISTRY   = credentials('ecr-registry')
+        ECR_REPO       = "${env.ECR_REPOSITORY ?: 'my-org/app'}"
+        FULL_IMAGE     = "${ECR_REGISTRY}/${ECR_REPO}:${params.IMAGE_TAG}"
+        CHART_PATH     = 'helm/app-chart'
+        PROMETHEUS_URL = 'http://prometheus.monitoring.svc.cluster.local:9090'
+    }
+
+    stages {
+        // ── Validate Parameters ───────────────────────────────────────────────
+        stage('Validate') {
+            steps {
+                script {
+                    if (!params.IMAGE_TAG) {
+                        error('IMAGE_TAG parameter is required')
+                    }
+                    currentBuild.displayName = "#${BUILD_NUMBER} ${params.IMAGE_TAG} → ${params.TARGET_ENV}"
+                    echo "Deploying: ${env.FULL_IMAGE}"
+                }
+            }
+        }
+
+        // ── Development ───────────────────────────────────────────────────────
+        stage('Deploy Dev') {
+            when {
+                anyOf {
+                    expression { params.TARGET_ENV == 'all' }
+                    expression { params.TARGET_ENV == 'dev' }
+                }
+            }
+            steps {
+                deployToKubernetes(
+                    service:      env.SERVICE_NAME,
+                    namespace:    'development',
+                    image:        env.FULL_IMAGE,
+                    chartPath:    env.CHART_PATH,
+                    valuesFile:   'helm/app-chart/values-dev.yaml',
+                    timeout:      '5m',
+                    smokeTestUrl: "http://${env.SERVICE_NAME}.development.svc.cluster.local/health",
+                    dryRun:       params.DRY_RUN
+                )
+            }
+            post {
+                success {
+                    notifySlack(
+                        channel: '#devops-deployments',
+                        color:   'good',
+                        message: ":rocket: *${env.SERVICE_NAME}* deployed to *dev*",
+                        fields:  [['Version', params.IMAGE_TAG]]
+                    )
+                }
+            }
+        }
+
+        // ── Integration Tests (post-dev) ──────────────────────────────────────
+        stage('Integration Tests') {
+            when {
+                anyOf {
+                    expression { params.TARGET_ENV == 'all' }
+                    expression { params.TARGET_ENV == 'staging' }
+                }
+            }
+            steps {
+                sh '''
+                    set -euo pipefail
+                    # Run integration test suite against dev
+                    docker run --rm \\
+                        -e TARGET_URL="http://${SERVICE_NAME}.development.svc.cluster.local" \\
+                        -e API_KEY="${DEV_API_KEY}" \\
+                        ${ECR_REGISTRY}/integration-tests:latest \\
+                        python -m pytest tests/integration/ -v --tb=short
+                '''
+            }
+        }
+
+        // ── Staging ───────────────────────────────────────────────────────────
+        stage('Deploy Staging') {
+            when {
+                anyOf {
+                    expression { params.TARGET_ENV == 'all' }
+                    expression { params.TARGET_ENV == 'staging' }
+                }
+            }
+            steps {
+                deployToKubernetes(
+                    service:      env.SERVICE_NAME,
+                    namespace:    'staging',
+                    image:        env.FULL_IMAGE,
+                    chartPath:    env.CHART_PATH,
+                    valuesFile:   'helm/app-chart/values-staging.yaml',
+                    timeout:      '8m',
+                    smokeTestUrl: "https://${env.SERVICE_NAME}.staging.example.com/health",
+                    dryRun:       params.DRY_RUN
+                )
+            }
+        }
+
+        // ── Staging Smoke + Load Test ─────────────────────────────────────────
+        stage('Staging Validation') {
+            when {
+                expression { params.TARGET_ENV == 'all' || params.TARGET_ENV == 'staging' }
+            }
+            parallel {
+                stage('Smoke Tests') {
+                    steps {
+                        sh '''
+                            python tests/smoke/run_smoke.py \\
+                                --url "https://${SERVICE_NAME}.staging.example.com" \\
+                                --timeout 30
+                        '''
+                    }
+                }
+                stage('Load Test (5min)') {
+                    steps {
+                        sh '''
+                            docker run --rm \\
+                                grafana/k6:latest run \\
+                                --vus 20 --duration 5m \\
+                                --out json=k6-results.json \\
+                                tests/load/basic.js
+                        '''
+                    }
+                    post {
+                        always {
+                            archiveArtifacts artifacts: 'k6-results.json', allowEmptyArchive: true
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Production Approval ───────────────────────────────────────────────
+        stage('Production Approval') {
+            when {
+                anyOf {
+                    expression { params.TARGET_ENV == 'all' }
+                    expression { params.TARGET_ENV == 'prod' }
+                }
+                not { expression { params.DRY_RUN } }
+            }
+            steps {
+                timeout(time: 4, unit: 'HOURS') {
+                    input(
+                        message: "Deploy ${env.SERVICE_NAME}:${params.IMAGE_TAG} to PRODUCTION?",
+                        ok: 'Deploy',
+                        submitter: 'sre-team,release-managers',
+                        parameters: [
+                            text(
+                                name:         'CHANGE_TICKET',
+                                description:  'Change management ticket number (e.g. CHG0012345)',
+                                defaultValue: ''
+                            )
+                        ]
+                    )
+                }
+            }
+        }
+
+        // ── Production (Canary) ───────────────────────────────────────────────
+        stage('Deploy Production') {
+            when {
+                anyOf {
+                    expression { params.TARGET_ENV == 'all' }
+                    expression { params.TARGET_ENV == 'prod' }
+                }
+            }
+            steps {
+                script {
+                    if (params.SKIP_CANARY) {
+                        // Emergency direct deploy (requires elevated approval)
+                        echo "SKIP_CANARY=true — performing direct 100% deploy"
+                        deployToKubernetes(
+                            service:    env.SERVICE_NAME,
+                            namespace:  'production',
+                            image:      env.FULL_IMAGE,
+                            chartPath:  env.CHART_PATH,
+                            valuesFile: 'helm/app-chart/values-prod.yaml',
+                            timeout:    '10m',
+                            dryRun:     params.DRY_RUN
+                        )
+                    } else {
+                        canaryDeploy(
+                            service:             env.SERVICE_NAME,
+                            namespace:           'production',
+                            image:               env.FULL_IMAGE,
+                            chartPath:           env.CHART_PATH,
+                            valuesFile:          'helm/app-chart/values-prod.yaml',
+                            steps:               [10, 50, 100],
+                            stepDurationMinutes: 5,
+                            errorRateThreshold:  1.0,
+                            latencyThreshold:    300,
+                            prometheusUrl:       env.PROMETHEUS_URL,
+                            requireApproval:     [50]
+                        )
+                    }
+                }
+            }
+            post {
+                success {
+                    notifySlack(
+                        channel: '#devops-deployments',
+                        color:   'good',
+                        message: ":tada: *${env.SERVICE_NAME}* successfully deployed to *production*",
+                        fields:  [
+                            ['Version',  params.IMAGE_TAG],
+                            ['Strategy', params.SKIP_CANARY ? 'Direct' : 'Canary']
+                        ]
+                    )
+                }
+                failure {
+                    notifySlack(
+                        channel: '#devops-critical',
+                        color:   'danger',
+                        message: ":rotating_light: *PROD DEPLOY FAILED* — ${env.SERVICE_NAME}:${params.IMAGE_TAG}"
+                    )
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            cleanWs()
+        }
+    }
+}

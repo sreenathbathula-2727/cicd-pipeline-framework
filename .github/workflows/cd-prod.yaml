@@ -1,0 +1,289 @@
+name: CD — Production Canary Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Docker image tag to promote to production"
+        required: true
+      skip_canary:
+        description: "Skip canary and deploy 100% (emergency only)"
+        required: false
+        default: "false"
+      change_ticket:
+        description: "Change management ticket (e.g. CHG0012345)"
+        required: true
+
+permissions:
+  id-token: write
+  contents: read
+  deployments: write
+
+env:
+  KUBECONFIG_SECRET: KUBECONFIG_PROD
+  NAMESPACE: production
+  CHART_PATH: helm/app-chart
+
+jobs:
+  # ── Pre-flight: verify image exists and is signed ─────────────────────────
+  preflight:
+    name: Pre-flight Checks
+    runs-on: ubuntu-latest
+    environment: production
+    outputs:
+      full-image: ${{ steps.resolve.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Login to ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Resolve and verify image
+        id: resolve
+        run: |
+          IMAGE="${{ steps.ecr-login.outputs.registry }}/${{ secrets.ECR_REPOSITORY }}:${{ inputs.image_tag }}"
+          echo "Verifying image: $IMAGE"
+
+          # Verify image exists
+          docker manifest inspect "$IMAGE" > /dev/null
+
+          # Verify attestation (Cosign)
+          cosign verify \
+            --certificate-identity-regexp="https://github.com/${{ github.repository }}" \
+            --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
+            "$IMAGE"
+
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "Image verified: $IMAGE"
+
+      - name: Log deployment start
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.repos.createDeployment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              ref: context.sha,
+              environment: 'production',
+              description: 'Canary deployment: ${{ inputs.image_tag }}',
+              auto_merge: false,
+              required_contexts: []
+            });
+
+  # ── Canary 10% ────────────────────────────────────────────────────────────
+  canary-10:
+    name: Canary 10%
+    runs-on: ubuntu-latest
+    needs: [preflight]
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure kubeconfig
+        run: |
+          mkdir -p ~/.kube
+          echo "${{ secrets[env.KUBECONFIG_SECRET] }}" > ~/.kube/config
+          chmod 600 ~/.kube/config
+
+      - name: Deploy canary (10%)
+        run: |
+          IMAGE="${{ needs.preflight.outputs.full-image }}"
+          IMAGE_REPO="${IMAGE%:*}"
+          IMAGE_TAG="${IMAGE#*:}"
+
+          helm upgrade --install ${{ secrets.SERVICE_NAME }} ${{ env.CHART_PATH }} \
+            --namespace ${{ env.NAMESPACE }} \
+            --values ${{ env.CHART_PATH }}/values-prod.yaml \
+            --set image.repository="$IMAGE_REPO" \
+            --set image.tag="$IMAGE_TAG" \
+            --set canary.enabled=true \
+            --set canary.weight=10 \
+            --timeout 8m \
+            --atomic \
+            --wait
+
+      - name: Monitor canary 10% (5 minutes)
+        run: |
+          echo "Monitoring canary at 10% for 5 minutes..."
+          for i in $(seq 1 30); do
+            sleep 10
+            ERROR_RATE=$(curl -sf "${{ secrets.PROMETHEUS_URL }}/api/v1/query" \
+              --data-urlencode 'query=100 * sum(rate(http_requests_total{service="${{ secrets.SERVICE_NAME }}",status=~"5.."}[2m])) / sum(rate(http_requests_total{service="${{ secrets.SERVICE_NAME }}"}[2m]))' \
+              | jq -r '.data.result[0].value[1] // "0"')
+
+            P99=$(curl -sf "${{ secrets.PROMETHEUS_URL }}/api/v1/query" \
+              --data-urlencode 'query=histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket{service="${{ secrets.SERVICE_NAME }}"}[2m])) by (le)) * 1000' \
+              | jq -r '.data.result[0].value[1] // "0"')
+
+            echo "Check $i/30: error_rate=${ERROR_RATE}% p99=${P99}ms"
+
+            if (( $(echo "$ERROR_RATE > 1.0" | bc -l) )); then
+              echo "ERROR RATE EXCEEDED: $ERROR_RATE% > 1.0%"
+              exit 1
+            fi
+            if (( $(echo "$P99 > 300" | bc -l) )); then
+              echo "LATENCY EXCEEDED: ${P99}ms > 300ms"
+              exit 1
+            fi
+          done
+          echo "Canary 10% healthy"
+
+  # ── Approval gate before 50% ───────────────────────────────────────────────
+  approve-50:
+    name: Approve 50% Promotion
+    runs-on: ubuntu-latest
+    needs: [canary-10]
+    environment:
+      name: production-50pct
+      url: https://grafana.example.com/d/canary-dashboard
+    steps:
+      - name: Awaiting approval
+        run: echo "Approved for 50% canary"
+
+  # ── Canary 50% ────────────────────────────────────────────────────────────
+  canary-50:
+    name: Canary 50%
+    runs-on: ubuntu-latest
+    needs: [approve-50, preflight]
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure kubeconfig
+        run: |
+          mkdir -p ~/.kube
+          echo "${{ secrets[env.KUBECONFIG_SECRET] }}" > ~/.kube/config
+          chmod 600 ~/.kube/config
+
+      - name: Promote canary to 50%
+        run: |
+          IMAGE="${{ needs.preflight.outputs.full-image }}"
+          IMAGE_REPO="${IMAGE%:*}"
+          IMAGE_TAG="${IMAGE#*:}"
+
+          helm upgrade ${{ secrets.SERVICE_NAME }} ${{ env.CHART_PATH }} \
+            --namespace ${{ env.NAMESPACE }} \
+            --values ${{ env.CHART_PATH }}/values-prod.yaml \
+            --set image.repository="$IMAGE_REPO" \
+            --set image.tag="$IMAGE_TAG" \
+            --set canary.enabled=true \
+            --set canary.weight=50 \
+            --timeout 8m \
+            --atomic \
+            --wait
+
+      - name: Monitor canary 50% (10 minutes)
+        run: |
+          echo "Monitoring canary at 50% for 10 minutes..."
+          for i in $(seq 1 60); do
+            sleep 10
+            ERROR_RATE=$(curl -sf "${{ secrets.PROMETHEUS_URL }}/api/v1/query" \
+              --data-urlencode 'query=100 * sum(rate(http_requests_total{service="${{ secrets.SERVICE_NAME }}",status=~"5.."}[2m])) / sum(rate(http_requests_total{service="${{ secrets.SERVICE_NAME }}"}[2m]))' \
+              | jq -r '.data.result[0].value[1] // "0"')
+            echo "Check $i/60: error_rate=${ERROR_RATE}%"
+            if (( $(echo "$ERROR_RATE > 1.0" | bc -l) )); then
+              echo "Abort: ERROR_RATE=$ERROR_RATE% exceeds threshold"
+              exit 1
+            fi
+          done
+
+  # ── Full Production Deploy ─────────────────────────────────────────────────
+  deploy-100:
+    name: Full Production (100%)
+    runs-on: ubuntu-latest
+    needs: [canary-50, preflight]
+    environment:
+      name: production
+      url: https://app.example.com
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure kubeconfig
+        run: |
+          mkdir -p ~/.kube
+          echo "${{ secrets[env.KUBECONFIG_SECRET] }}" > ~/.kube/config
+          chmod 600 ~/.kube/config
+
+      - name: Promote to 100%
+        run: |
+          IMAGE="${{ needs.preflight.outputs.full-image }}"
+          IMAGE_REPO="${IMAGE%:*}"
+          IMAGE_TAG="${IMAGE#*:}"
+
+          helm upgrade ${{ secrets.SERVICE_NAME }} ${{ env.CHART_PATH }} \
+            --namespace ${{ env.NAMESPACE }} \
+            --values ${{ env.CHART_PATH }}/values-prod.yaml \
+            --set image.repository="$IMAGE_REPO" \
+            --set image.tag="$IMAGE_TAG" \
+            --set canary.enabled=false \
+            --set canary.weight=0 \
+            --timeout 10m \
+            --atomic \
+            --wait \
+            --cleanup-on-fail
+
+      - name: Verify rollout
+        run: |
+          kubectl rollout status deployment/${{ secrets.SERVICE_NAME }} \
+            --namespace ${{ env.NAMESPACE }} \
+            --timeout=10m
+
+      - name: Post-deploy smoke test
+        run: |
+          for i in 1 2 3; do
+            STATUS=$(curl -sf -o /dev/null -w '%{http_code}' https://app.example.com/health)
+            if [ "$STATUS" = "200" ]; then
+              echo "Smoke test passed (HTTP 200)"
+              exit 0
+            fi
+            echo "Attempt $i: HTTP $STATUS — retrying..."
+            sleep 15
+          done
+          echo "Smoke test FAILED"
+          exit 1
+
+      - name: Notify Slack — success
+        if: success()
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_DEPLOYMENTS }}
+          payload: |
+            {
+              "text": ":tada: *${{ secrets.SERVICE_NAME }}* successfully deployed to *production*",
+              "attachments": [{
+                "color": "good",
+                "fields": [
+                  {"title": "Version", "value": "${{ inputs.image_tag }}", "short": true},
+                  {"title": "Change", "value": "${{ inputs.change_ticket }}", "short": true},
+                  {"title": "Deployed by", "value": "${{ github.actor }}", "short": true}
+                ]
+              }]
+            }
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+
+      - name: Notify Slack — failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_CRITICAL }}
+          payload: |
+            {
+              "text": ":rotating_light: *PROD DEPLOY FAILED* — ${{ secrets.SERVICE_NAME }}:${{ inputs.image_tag }}",
+              "attachments": [{
+                "color": "danger",
+                "fields": [
+                  {"title": "Actor", "value": "${{ github.actor }}", "short": true},
+                  {"title": "Run", "value": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}", "short": false}
+                ]
+              }]
+            }
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}

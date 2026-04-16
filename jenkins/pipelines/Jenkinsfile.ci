@@ -1,0 +1,230 @@
+#!/usr/bin/env groovy
+/**
+ * Jenkinsfile.ci — Standard CI Pipeline
+ *
+ * Stages: Checkout → Lint → Unit Test → Security Scan → Build → Push
+ *
+ * Required Jenkins credentials:
+ *   sonar-token       — SonarQube auth token (Secret Text)
+ *   slack-webhook-url — Slack incoming webhook (Secret Text)
+ *
+ * Required Jenkins tools:
+ *   SonarScanner — SonarQube Scanner
+ *   docker       — Docker (with BuildKit)
+ *
+ * Environment variables (set in job or Multibranch Pipeline):
+ *   ECR_REGISTRY    — e.g. 123456789012.dkr.ecr.us-east-1.amazonaws.com
+ *   ECR_REPOSITORY  — e.g. my-org/order-service
+ *   AWS_REGION      — e.g. us-east-1
+ *   SERVICE_NAME    — e.g. order-service
+ */
+
+@Library('cicd-framework') _
+
+pipeline {
+    agent {
+        kubernetes {
+            yaml '''
+                apiVersion: v1
+                kind: Pod
+                spec:
+                  containers:
+                  - name: docker
+                    image: docker:24-dind
+                    securityContext:
+                      privileged: true
+                    volumeMounts:
+                    - name: docker-storage
+                      mountPath: /var/lib/docker
+                  - name: kubectl
+                    image: bitnami/kubectl:1.28
+                    command: ["cat"]
+                    tty: true
+                  - name: python
+                    image: python:3.11-slim
+                    command: ["cat"]
+                    tty: true
+                  volumes:
+                  - name: docker-storage
+                    emptyDir: {}
+            '''
+        }
+    }
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+        disableConcurrentBuilds()
+        timeout(time: 30, unit: 'MINUTES')
+        timestamps()
+        ansiColor('xterm')
+    }
+
+    environment {
+        SERVICE_NAME    = "${env.SERVICE_NAME ?: 'app'}"
+        ECR_REGISTRY    = credentials('ecr-registry')
+        IMAGE_REPO      = "${ECR_REGISTRY}/${env.ECR_REPOSITORY}"
+        GIT_SHA         = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
+        DOCKER_IMAGE    = "${IMAGE_REPO}:${GIT_SHA}-${BUILD_NUMBER}"
+    }
+
+    stages {
+        // ── Checkout ─────────────────────────────────────────────────────────
+        stage('Checkout') {
+            steps {
+                checkout scm
+                script {
+                    currentBuild.displayName = "#${BUILD_NUMBER} ${env.GIT_SHA}"
+                    currentBuild.description = "Branch: ${BRANCH_NAME}"
+                }
+            }
+        }
+
+        // ── Lint ─────────────────────────────────────────────────────────────
+        stage('Lint') {
+            parallel {
+                stage('YAML Lint') {
+                    steps {
+                        container('python') {
+                            sh '''
+                                pip install yamllint --quiet
+                                yamllint -c .yamllint . || true
+                            '''
+                        }
+                    }
+                }
+                stage('Dockerfile Lint') {
+                    steps {
+                        container('docker') {
+                            sh '''
+                                docker run --rm -i hadolint/hadolint:latest-alpine \\
+                                    < Dockerfile
+                            '''
+                        }
+                    }
+                }
+                stage('Secret Detection') {
+                    steps {
+                        container('docker') {
+                            sh '''
+                                docker run --rm \\
+                                    -v $(pwd):/repo \\
+                                    zricethezav/gitleaks:latest detect \\
+                                    --source=/repo \\
+                                    --exit-code=1 \\
+                                    --verbose
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Unit Tests ───────────────────────────────────────────────────────
+        stage('Unit Tests') {
+            steps {
+                container('python') {
+                    sh '''
+                        pip install -r requirements.txt --quiet
+                        pip install pytest pytest-cov --quiet
+                        python -m pytest tests/ \\
+                            --cov=. \\
+                            --cov-report=xml:coverage.xml \\
+                            --cov-fail-under=80 \\
+                            --junitxml=test-results.xml \\
+                            -v
+                    '''
+                }
+            }
+            post {
+                always {
+                    junit 'test-results.xml'
+                    publishCoverage(
+                        adapters: [coberturaAdapter('coverage.xml')],
+                        sourceFileResolver: sourceFiles('STORE_LAST_BUILD')
+                    )
+                }
+            }
+        }
+
+        // ── Static Analysis ──────────────────────────────────────────────────
+        stage('SonarQube') {
+            steps {
+                runSonarQube(
+                    projectKey:     env.SERVICE_NAME,
+                    sources:        '.',
+                    exclusions:     '**/tests/**,**/__pycache__/**',
+                    coverageReport: 'coverage.xml',
+                    language:       'py',
+                    qualityGate:    true
+                )
+            }
+        }
+
+        // ── Build & Push ─────────────────────────────────────────────────────
+        stage('Build & Push') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'develop'
+                    branch pattern: 'release/*', comparator: 'GLOB'
+                }
+            }
+            steps {
+                container('docker') {
+                    script {
+                        buildDockerImage(
+                            imageName:  env.ECR_REPOSITORY,
+                            registry:   env.ECR_REGISTRY,
+                            buildArgs:  [
+                                'APP_VERSION': env.GIT_SHA,
+                                'BUILD_DATE':  sh(script: 'date -u +%Y-%m-%dT%H:%M:%SZ', returnStdout: true).trim()
+                            ]
+                        )
+                    }
+                }
+            }
+        }
+
+        // ── Container Security Scan ──────────────────────────────────────────
+        stage('Container Scan') {
+            when { expression { env.DOCKER_IMAGE != null } }
+            steps {
+                container('docker') {
+                    runSecurityScan(
+                        fullImage:      env.DOCKER_IMAGE,
+                        failOnCritical: true,
+                        failOnHigh:     false
+                    )
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            archiveArtifacts(
+                artifacts: 'security-reports/**,coverage.xml',
+                allowEmptyArchive: true
+            )
+            cleanWs()
+        }
+        success {
+            notifySlack(
+                channel: '#devops-builds',
+                color:   'good',
+                message: ":white_check_mark: CI passed for *${env.SERVICE_NAME}*",
+                fields:  [
+                    ['Image', env.DOCKER_IMAGE ?: 'N/A'],
+                    ['Coverage', "${env.LINE_COVERAGE ?: 'N/A'}%"]
+                ]
+            )
+        }
+        failure {
+            notifySlack(
+                channel: '#devops-builds',
+                color:   'danger',
+                message: ":x: CI FAILED for *${env.SERVICE_NAME}*"
+            )
+        }
+    }
+}

@@ -1,0 +1,77 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+.tox/
+.venv/
+venv/
+env/
+
+# Test outputs
+test-results*.xml
+k6-results.json
+
+# Security scan outputs
+trivy*.sarif
+trivy*.json
+trivy-table.txt
+security-reports/
+checkov-results.sarif
+.trivyignore
+
+# Jenkins
+.jenkins/
+jenkins-cli.jar
+
+# Kubernetes
+kubeconfig
+*.kubeconfig
+*.kube
+
+# Helm
+helm/*/charts/
+*.tgz
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.backup
+.terraform.lock.hcl
+*.tfvars
+!*.tfvars.example
+terraform.tfplan
+
+# Secrets
+*.env
+.env
+.env.*
+secrets/
+*.pem
+*.key
+*.p12
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# Build artifacts
+*.tar.gz
+*.zip
+sbom.json
